@@ -457,11 +457,18 @@ class _NumpyBackend:
             metadata.full_length,
             metadata.cw_offset,
         )
-        if new_data:
-            output = np.zeros(block_length, dtype=np.int8)
-        else:
-            previous = self._harq_buffers.get(key)
-            output = previous.copy() if previous is not None else np.zeros(block_length, dtype=np.int8)
+        previous = None if new_data else self._harq_buffers.get(key)
+        finite = np.zeros(block_length, dtype=np.int32)
+        markers = np.zeros(block_length, dtype=np.int32)
+        if previous is not None:
+            previous_i16 = previous.astype(np.int16)
+            previous_markers = np.abs(previous_i16) == LLR_INFINITY
+            finite += np.where(previous_markers, 0, previous_i16).astype(np.int32)
+            markers += np.where(
+                previous_i16 == LLR_INFINITY,
+                1,
+                np.where(previous_i16 == -LLR_INFINITY, -1, 0),
+            )
         nof_systematic_bits = (parameters["K"] - 2) * lifting_size
         nof_info_bits = nof_systematic_bits - metadata.nof_filler_bits
         shift_k0 = (
@@ -475,53 +482,37 @@ class _NumpyBackend:
             * lifting_size
         )
 
-        source = deinterleaved
+        indices = np.empty(deinterleaved.size, dtype=np.int32)
         source_offset = 0
         tmp_index = shift_k0
-        copy_mode = new_data
-        while source_offset < source.size:
-            remaining = source[source_offset:]
-            if tmp_index < nof_info_bits:
-                count = min(nof_info_bits - tmp_index, remaining.size)
-                target = output[tmp_index : tmp_index + count]
-                if copy_mode:
-                    output[:tmp_index] = 0
-                    target[:] = remaining[:count]
-                else:
-                    target[:] = np.clip(
-                        target.astype(np.int32)
-                        + remaining[:count].astype(np.int32),
-                        -LLR_INFINITY,
-                        LLR_INFINITY,
-                    )
-                tmp_index += count
-                source_offset += count
-            elif copy_mode:
-                output[:nof_info_bits] = 0
-
-            if copy_mode:
-                output[nof_info_bits:nof_systematic_bits] = LLR_INFINITY
-            if tmp_index < nof_systematic_bits:
+        while source_offset < deinterleaved.size:
+            if nof_info_bits <= tmp_index < nof_systematic_bits:
                 tmp_index = nof_systematic_bits
-
-            remaining = source[source_offset:]
-            count = min(buffer_length - tmp_index, remaining.size)
-            target = output[tmp_index : tmp_index + count]
-            if copy_mode:
-                target[:] = remaining[:count]
-            else:
-                target[:] = np.clip(
-                    target.astype(np.int32) + remaining[:count].astype(np.int32),
-                    -LLR_INFINITY,
-                    LLR_INFINITY,
-                )
+            chunk_stop = nof_info_bits if tmp_index < nof_info_bits else buffer_length
+            count = min(chunk_stop - tmp_index, deinterleaved.size - source_offset)
+            if count <= 0:
+                tmp_index = nof_systematic_bits % buffer_length
+                continue
+            indices[source_offset : source_offset + count] = (
+                tmp_index + np.arange(count, dtype=np.int32)
+            ) % buffer_length
             tmp_index = (tmp_index + count) % buffer_length
             source_offset += count
-            if source_offset < source.size:
-                copy_mode = False
 
-        if copy_mode and tmp_index != 0:
-            output[tmp_index:] = 0
+        contributions = deinterleaved.astype(np.int32)
+        is_marker = np.abs(contributions) == LLR_INFINITY
+        marker_sign = np.where(contributions > 0, 1, -1) * is_marker
+        np.add.at(markers, indices, marker_sign)
+        np.add.at(finite, indices, np.where(is_marker, 0, contributions))
+
+        output = np.clip(finite, -LLR_FINITE_MAX, LLR_FINITE_MAX).astype(np.int8)
+        fixed = np.where(
+            markers > 0,
+            LLR_INFINITY,
+            np.where(markers < 0, -LLR_INFINITY, 0),
+        )
+        output = np.where(markers != 0, fixed, output).astype(np.int8)
+        output[nof_info_bits:nof_systematic_bits] = LLR_INFINITY
         self._harq_buffers[key] = output.copy()
         return DematchedCodeBlock(
             llrs=output,

@@ -348,5 +348,16 @@
   "tests/ldpc/test_public.py::test_noiseless_chain_through_public_crc",
   "tests/ldpc/test_public.py::test_public_backend_and_llr_dtype",
   "tests/ldpc/test_public.py::test_public_zero_llr_failure",
-  "tests/ldpc/test_public.py::test_rate_dematch_combines_repeated_buffer_positions_both_backends"
+  "tests/ldpc/test_public.py::test_rate_dematch_combines_repeated_buffer_positions_both_backends",
+  "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[-64-HARQ-924]",
+  "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[-64-repetition-1848]",
+  "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[1-HARQ-924]",
+  "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[1-repetition-1848]",
+  "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[60-HARQ-924]",
+  "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[60-repetition-1848]",
+  "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[61-HARQ-924]",
+  "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[61-repetition-1848]",
+  "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[64-HARQ-924]",
+  "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[64-repetition-1848]",
+  "tests/ldpc/test_public.py::test_rate_dematch_wide_accumulation_and_fixed_markers_both_backends"
 ]

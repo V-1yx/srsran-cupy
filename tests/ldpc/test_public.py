@@ -137,6 +137,59 @@ def test_rate_dematch_combines_repeated_buffer_positions_both_backends():
     np.testing.assert_array_equal(_host(result.llrs), np.full(924, 2, dtype=np.int8))
 
 
+@pytest.mark.parametrize(("mode", "length"), (("repetition", 1848), ("HARQ", 924)))
+@pytest.mark.parametrize("value", (1, 60, 61, 64, -64))
+def test_rate_dematch_finite_llr_saturation_both_backends(value, mode, length):
+    ldpc.clear_cache()
+    metadata = CodeBlockMetadata(
+        base_graph=BaseGraph.BG1,
+        lifting_size=14,
+        rv=0,
+        modulation="BPSK",
+        full_length=924,
+        rm_length=length,
+        nof_filler_bits=0,
+    )
+    llrs = backend.xp.full(length, value, dtype=backend.xp.int8)
+    result = ldpc.rate_dematch(llrs, metadata, new_data=True)
+    if mode == "HARQ":
+        result = ldpc.rate_dematch(llrs, metadata, new_data=False)
+        assert result.combined_with_previous
+    expected = np.full(924, np.clip(2 * value, -120, 120), dtype=np.int8)
+    np.testing.assert_array_equal(_host(result.llrs), expected)
+
+
+def test_rate_dematch_wide_accumulation_and_fixed_markers_both_backends():
+    metadata = CodeBlockMetadata(
+        base_graph=BaseGraph.BG1,
+        lifting_size=14,
+        rv=0,
+        modulation="BPSK",
+        full_length=924,
+        rm_length=2772,
+        nof_filler_bits=0,
+    )
+    mixed = np.concatenate(
+        (
+            np.full(924, 120, dtype=np.int8),
+            np.full(924, 120, dtype=np.int8),
+            np.full(924, -100, dtype=np.int8),
+        )
+    )
+    result = ldpc.rate_dematch(
+        backend.xp.asarray(mixed), metadata, new_data=True
+    )
+    np.testing.assert_array_equal(_host(result.llrs), np.full(924, 120, dtype=np.int8))
+
+    for value in (127, -127):
+        result = ldpc.rate_dematch(
+            backend.xp.full(2772, value, dtype=backend.xp.int8),
+            metadata,
+            new_data=True,
+        )
+        np.testing.assert_array_equal(_host(result.llrs), np.full(924, value, dtype=np.int8))
+
+
 def test_early_termination_honors_minimum_iterations_both_backends():
     rng = np.random.default_rng(6122026)
     message = rng.integers(0, 2, size=22 * 128, dtype=np.uint8)

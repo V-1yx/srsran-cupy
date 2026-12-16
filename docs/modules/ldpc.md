@@ -54,7 +54,10 @@ ldpc.decode_batch(codeword_llrs, config)
 - GPU 数组保留在设备上；输入可以是主机数组或所选后端的数组。
 - TB/CB CRC 调用 7号 `crc_bits`；本模块不复制生产 CRC。
 - 静态基图、shift 和节点索引按 BG/Zc 私有缓存；未验证多设备并发。
-- 同一速率匹配块重复选中同一缓冲位置时先合并 LLR，再按有限范围饱和。
+- 同一速率匹配块及 HARQ 重传的有限 LLR 使用 `int32` 合并后统一饱和到
+  `[-120,120]`；±127 固定标记单独保留，filler 始终输出 +127。
+- CuPy 的批量译码使用单个融合核完成全部层迭代与收敛检查；编码尾部校验行
+  批量计算，避免按校验行逐次发射小算子。
 - HARQ 重传通过 `new_data=False` 对同一元数据键的私有缓冲做饱和合并；
   `clear_cache()` 释放该状态，不清理公共 CUDA 内存池。
 
@@ -64,7 +67,7 @@ ldpc.decode_batch(codeword_llrs, config)
   Rate matcher 25 组、Decoder 102 组及全零/近零 102 组；保留逐比特断言。
 - `tests/ldpc/test_public.py`：公共入口/后端类型、独立 `H·cᵀ=0`、经 7号公共
   CRC 的无噪声闭环、同传输与 HARQ LLR 合并、早停最小迭代约束和全零 LLR
-  失败语义。
+  失败语义；另覆盖 ±120 有限饱和、多圈混合正负合并、±127 固定标记和 filler。
 - 官方 `.dat`、参数头和哈希清单只在测试中读取，运行时不依赖向量文件。
 
 ```bash

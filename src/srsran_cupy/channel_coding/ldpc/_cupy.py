@@ -44,6 +44,144 @@ _RV_SHIFT_FACTOR = {
     BaseGraph.BG1: (0, 17, 33, 56),
     BaseGraph.BG2: (0, 13, 25, 43),
 }
+_DECODE_SOURCE = r"""
+extern "C" __global__ void ldpc_decode_batch(
+    const int* row_ptr,
+    const int* edge_nodes,
+    const int* edge_shifts,
+    const int* llrs,
+    unsigned char* hard_bits,
+    int* result_flags,
+    int input_length,
+    int info_nodes,
+    int full_nodes,
+    int lifting_size,
+    int copied_nodes,
+    int check_nodes,
+    int max_iterations,
+    int min_iterations,
+    int early_termination)
+{
+    __shared__ signed char soft[68 * 384];
+    __shared__ int min_one[384];
+    __shared__ int min_two[384];
+    __shared__ int min_index[384];
+    __shared__ unsigned char min_sign[384];
+    __shared__ int any_error;
+
+    const int batch_index = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int z = lifting_size;
+    for (int index = lane; index < full_nodes * z; index += z) {
+        soft[index] = 0;
+    }
+    __syncthreads();
+
+    const int* source = llrs + (long long)batch_index * input_length;
+    for (int node = 0; node < copied_nodes; ++node) {
+        int value = source[node * z + lane];
+        if (value > 64) value = 64;
+        if (value < -64) value = -64;
+        soft[(node + 2) * z + lane] = (signed char)value;
+    }
+    __syncthreads();
+
+    int converged = 0;
+    int iterations = max_iterations;
+    for (int iteration = 0; iteration < max_iterations; ++iteration) {
+        for (int row = 0; row < check_nodes; ++row) {
+            const int start = row_ptr[row];
+            const int stop = row_ptr[row + 1];
+            const int degree = stop - start;
+            if (degree <= 0) continue;
+
+            int first = 100000;
+            int second = 100000;
+            int first_edge = -1;
+            int sign = 0;
+            for (int edge = 0; edge < degree; ++edge) {
+                const int edge_index = start + edge;
+                const int node = edge_nodes[edge_index];
+                int position = lane + edge_shifts[edge_index];
+                if (position >= z) position -= z;
+                const int value = (int)soft[node * z + position];
+                const int magnitude = value < 0 ? -value : value;
+                sign ^= (value < 0);
+                if (magnitude < first) {
+                    second = first;
+                    first = magnitude;
+                    first_edge = edge;
+                } else if (magnitude < second) {
+                    second = magnitude;
+                }
+            }
+            if (second == 100000) second = first;
+            min_one[lane] = first;
+            min_two[lane] = second;
+            min_index[lane] = first_edge;
+            min_sign[lane] = (unsigned char)sign;
+            __syncthreads();
+
+            for (int edge = 0; edge < degree; ++edge) {
+                const int edge_index = start + edge;
+                const int node = edge_nodes[edge_index];
+                int position = lane - edge_shifts[edge_index];
+                if (position < 0) position += z;
+                int magnitude = min_index[position] != edge
+                    ? min_one[position] : min_two[position];
+                magnitude = (4 * magnitude + 2) / 5;
+                const int v2c = (int)soft[node * z + lane];
+                const int final_sign = (int)min_sign[position] ^ (v2c < 0);
+                const int c2v = final_sign ? -magnitude : magnitude;
+                int combined = v2c + c2v;
+                if (combined > 120) combined = 127;
+                else if (combined < -120) combined = -127;
+                soft[node * z + lane] = (signed char)combined;
+            }
+            __syncthreads();
+        }
+
+        const int should_check = early_termination
+            ? (iteration + 1 >= min_iterations)
+            : (iteration + 1 == max_iterations);
+        if (should_check) {
+            if (lane == 0) any_error = 0;
+            __syncthreads();
+            int bad = 0;
+            for (int row = 0; row < check_nodes; ++row) {
+                int parity = 0;
+                for (int edge = row_ptr[row]; edge < row_ptr[row + 1]; ++edge) {
+                    int position = lane + edge_shifts[edge];
+                    if (position >= z) position -= z;
+                    const int node = edge_nodes[edge];
+                    parity ^= (soft[node * z + position] <= 0);
+                }
+                if (parity) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad) atomicExch(&any_error, 1);
+            __syncthreads();
+            converged = (any_error == 0);
+            if (early_termination && converged) {
+                iterations = iteration + 1;
+                break;
+            }
+        }
+    }
+
+    const long long output_offset = (long long)batch_index * info_nodes * z;
+    for (int node = 0; node < info_nodes; ++node) {
+        hard_bits[output_offset + node * z + lane] =
+            (unsigned char)(soft[node * z + lane] <= 0);
+    }
+    if (lane == 0) {
+        result_flags[batch_index * 2] = converged;
+        result_flags[batch_index * 2 + 1] = iterations;
+    }
+}
+"""
 @dataclass(frozen=True, slots=True)
 class _CupyGraph:
     matrix: Any
@@ -51,6 +189,15 @@ class _CupyGraph:
     row_shifts: tuple[Any, ...]
     row_nodes_host: tuple[np.ndarray, ...]
     row_shifts_host: tuple[np.ndarray, ...]
+    tail_nodes: Any
+    tail_shifts: Any
+    tail_valid: Any
+    decoder_nodes: Any
+    decoder_shifts: Any
+    decoder_valid: Any
+    row_ptr: Any
+    edge_nodes: Any
+    edge_shifts: Any
 
 
 def _compute_tb_crc_bits(tbs: int) -> int:
@@ -114,17 +261,6 @@ def _xor_reduce(values: Any) -> Any:
     return (cp.sum(values.astype(cp.int32), axis=0) & cp.int32(1)).astype(cp.uint8)
 
 
-def _saturated_add(left: Any, right: Any) -> Any:
-    a, b = cp.broadcast_arrays(cp.asarray(left, dtype=cp.int16), cp.asarray(right, dtype=cp.int16))
-    total = a.astype(cp.int32) + b.astype(cp.int32)
-    finite = cp.where(cp.abs(total) > LLR_FINITE_MAX, cp.where(total > 0, 127, -127), total)
-    return cp.where(
-        a == -b,
-        0,
-        cp.where(cp.abs(a) == 127, a, cp.where(cp.abs(b) == 127, b, finite)),
-    ).astype(cp.int8)
-
-
 class _CupyBackend:
     """Internal CuPy implementation selected by the public backend switch."""
 
@@ -137,6 +273,9 @@ class _CupyBackend:
         self._device_id = cp.cuda.Device().id
         self._graphs: dict[tuple[BaseGraph, int], _CupyGraph] = {}
         self._harq_buffers: dict[tuple[Any, ...], Any] = {}
+        self._decode_kernel = cp.RawKernel(
+            _DECODE_SOURCE, "ldpc_decode_batch", options=("-std=c++11",)
+        )
 
     @property
     def device_name(self) -> str:
@@ -179,6 +318,40 @@ class _CupyBackend:
             shifted[row, row_nodes_host[row]].astype(np.int16)
             for row in range(shifted.shape[0])
         )
+        parameters = _BG_PARAMETERS[base_graph]
+        k = parameters["K"]
+        m = parameters["M"]
+
+        def padded(rows: list[np.ndarray], shifts: list[np.ndarray]) -> tuple[np.ndarray, Any, Any]:
+            width = max(len(nodes) for nodes in rows)
+            nodes_out = np.zeros((len(rows), width), dtype=np.int32)
+            shifts_out = np.zeros((len(rows), width), dtype=np.int16)
+            valid_out = np.zeros((len(rows), width), dtype=np.uint8)
+            for index, (nodes, values) in enumerate(zip(rows, shifts)):
+                count = len(nodes)
+                nodes_out[index, :count] = nodes
+                shifts_out[index, :count] = values
+                valid_out[index, :count] = 1
+            return nodes_out, shifts_out, valid_out
+
+        tail_rows: list[np.ndarray] = []
+        tail_shifts_list: list[np.ndarray] = []
+        for row in range(4, m):
+            nodes = row_nodes_host[row]
+            selected = (nodes < k) | ((nodes >= k) & (nodes < k + 4))
+            tail_rows.append(nodes[selected])
+            tail_shifts_list.append(row_shifts_host[row][selected])
+        tail_nodes_host, tail_shifts_host, tail_valid_host = padded(
+            tail_rows, tail_shifts_list
+        )
+        decoder_nodes_host, decoder_shifts_host, decoder_valid_host = padded(
+            list(row_nodes_host), list(row_shifts_host)
+        )
+        row_ptr_host = np.zeros(m + 1, dtype=np.int32)
+        for row, nodes in enumerate(row_nodes_host):
+            row_ptr_host[row + 1] = row_ptr_host[row] + len(nodes)
+        edge_nodes_host = np.concatenate(row_nodes_host).astype(np.int32)
+        edge_shifts_host = np.concatenate(row_shifts_host).astype(np.int32)
         with self._cp.cuda.Device(self._device_id):
             graph = _CupyGraph(
                 matrix=self._cp.asarray(shifted),
@@ -186,6 +359,15 @@ class _CupyBackend:
                 row_shifts=tuple(self._cp.asarray(shifts) for shifts in row_shifts_host),
                 row_nodes_host=row_nodes_host,
                 row_shifts_host=row_shifts_host,
+                tail_nodes=self._cp.asarray(tail_nodes_host),
+                tail_shifts=self._cp.asarray(tail_shifts_host),
+                tail_valid=self._cp.asarray(tail_valid_host),
+                decoder_nodes=self._cp.asarray(decoder_nodes_host),
+                decoder_shifts=self._cp.asarray(decoder_shifts_host),
+                decoder_valid=self._cp.asarray(decoder_valid_host),
+                row_ptr=self._cp.asarray(row_ptr_host),
+                edge_nodes=self._cp.asarray(edge_nodes_host),
+                edge_shifts=self._cp.asarray(edge_shifts_host),
             )
         self._graphs[key] = graph
         return graph
@@ -368,30 +550,19 @@ class _CupyBackend:
         for parity, offset in zip((parity0, parity1, parity2, parity3), skips):
             codeblock[offset : offset + z] = parity
 
-        for check_node in range(4, m):
-            nodes = graph.row_nodes[check_node]
-            shifts = graph.row_shifts[check_node]
-            accumulator = cp.zeros(z, dtype=cp.uint8)
-            systematic_mask = nodes < k
-            systematic_nodes = nodes[systematic_mask]
-            if systematic_nodes.size:
-                rotated = cp.take_along_axis(
-                    codeblock.reshape(n_full, z)[systematic_nodes],
-                    (offsets[None, :] + shifts[systematic_mask][:, None]) % z,
-                    axis=1,
-                )
-                accumulator ^= _xor_reduce(rotated)
-            parity_mask = (nodes >= k) & (nodes < k + 4)
-            parity_nodes = nodes[parity_mask]
-            if parity_nodes.size:
-                rotated = cp.take_along_axis(
-                    codeblock.reshape(n_full, z)[parity_nodes],
-                    (offsets[None, :] + shifts[parity_mask][:, None]) % z,
-                    axis=1,
-                )
-                accumulator ^= _xor_reduce(rotated)
-            start = (k + check_node) * z
-            codeblock[start : start + z] = accumulator
+        parity_matrix = codeblock.reshape(n_full, z)
+        gathered = parity_matrix[graph.tail_nodes]
+        rotated = cp.take_along_axis(
+            gathered,
+            (offsets[None, None, :] + graph.tail_shifts[:, :, None]) % z,
+            axis=2,
+        )
+        masked = cp.where(graph.tail_valid[:, :, None] != 0, rotated, cp.uint8(0))
+        accumulator = (
+            cp.sum(masked.astype(cp.int32), axis=1) & cp.int32(1)
+        ).astype(cp.uint8)
+        start = (k + 4) * z
+        codeblock[start : start + accumulator.size] = accumulator.reshape(-1)
 
         encoded = codeblock[2 * z :]
         metadata = CodeBlockMetadata(
@@ -485,11 +656,18 @@ class _CupyBackend:
         systematic_bits = (parameters["K"] - 2) * lifting_size
         info_bits = systematic_bits - metadata.nof_filler_bits
         key = self._harq_key(metadata)
-        if new_data:
-            output = cp.zeros(block_length, dtype=cp.int8)
-        else:
-            previous = self._harq_buffers.get(key)
-            output = previous.copy() if previous is not None else cp.zeros(block_length, dtype=cp.int8)
+        previous = None if new_data else self._harq_buffers.get(key)
+        finite = cp.zeros(block_length, dtype=cp.int32)
+        markers = cp.zeros(block_length, dtype=cp.int32)
+        if previous is not None:
+            previous_i16 = previous.astype(cp.int16)
+            previous_markers = cp.abs(previous_i16) == LLR_INFINITY
+            finite += cp.where(previous_markers, 0, previous_i16).astype(cp.int32)
+            markers += cp.where(
+                previous_i16 == LLR_INFINITY,
+                1,
+                cp.where(previous_i16 == -LLR_INFINITY, -1, 0),
+            )
         shift_k0 = int(
             np.floor(
                 _RV_SHIFT_FACTOR[base_graph][metadata.rv]
@@ -516,14 +694,20 @@ class _CupyBackend:
             ) % buffer_length
             output_offset += count
             tmp_index = (tmp_index + count) % buffer_length
-        if new_data:
-            accumulator = cp.zeros(block_length, dtype=cp.int32)
-        else:
-            accumulator = output.astype(cp.int32)
-        cp.add.at(accumulator, indices, deinterleaved.astype(cp.int32))
-        output = cp.clip(
-            accumulator, -LLR_FINITE_MAX, LLR_FINITE_MAX
-        ).astype(cp.int8)
+
+        contributions = deinterleaved.astype(cp.int32)
+        is_marker = cp.abs(contributions) == LLR_INFINITY
+        marker_sign = cp.where(contributions > 0, 1, -1) * is_marker
+        cp.add.at(markers, indices, marker_sign)
+        cp.add.at(finite, indices, cp.where(is_marker, 0, contributions))
+
+        output = cp.clip(finite, -LLR_FINITE_MAX, LLR_FINITE_MAX).astype(cp.int8)
+        fixed = cp.where(
+            markers > 0,
+            LLR_INFINITY,
+            cp.where(markers < 0, -LLR_INFINITY, 0),
+        )
+        output = cp.where(markers != 0, fixed, output).astype(cp.int8)
         output[filler_start:filler_stop] = LLR_INFINITY
         self._harq_buffers[key] = output.copy()
         return DematchedCodeBlock(
@@ -552,6 +736,7 @@ class _CupyBackend:
         nof_layers = min(codeblock_length // z - k, m)
         offsets = cp.arange(z, dtype=cp.int32)
         converged = False
+        converged_checked = False
 
         for iteration in range(config.max_iterations):
             for check_node in range(nof_layers):
@@ -605,15 +790,19 @@ class _CupyBackend:
                     ),
                 )
             hard = (soft[:k].reshape(-1) <= 0).astype(cp.uint8)
+            if config.early_termination and iteration + 1 >= config.min_iterations:
+                converged = self._converged(soft, graph, nof_layers, z)
+                converged_checked = True
+                if converged:
+                    return DecodeResult(
+                        bits=hard,
+                        success=True,
+                        converged=True,
+                        iterations=iteration + 1,
+                        crc_ok=None,
+                    )
+        if not converged_checked:
             converged = self._converged(soft, graph, nof_layers, z)
-            if converged and config.early_termination and iteration + 1 >= config.min_iterations:
-                return DecodeResult(
-                    bits=hard,
-                    success=True,
-                    converged=True,
-                    iterations=iteration + 1,
-                    crc_ok=None,
-                )
         hard = (soft[:k].reshape(-1) <= 0).astype(cp.uint8)
         return DecodeResult(
             bits=hard,
@@ -646,127 +835,66 @@ class _CupyBackend:
         n_full = parameters["N_full"]
         m = parameters["M"]
         graph = self._graph(base_graph, z)
-        soft = cp.zeros((batch, n_full, z), dtype=cp.int32)
         copied = min((input_length // z) * z, (n_full - 2) * z)
-        if copied:
-            soft[:, 2 : 2 + copied // z, :] = cp.clip(
-                llrs[:, :copied], -64, 64
-            ).reshape(batch, -1, z)
         codeblock_length = max(input_length + 2 * z, k * z + 4 * z)
         codeblock_length = ceil(codeblock_length / z) * z
         nof_layers = min(codeblock_length // z - k, m)
-        offsets = cp.arange(z, dtype=cp.int32)
-        iteration_used = config.max_iterations
-
-        for iteration in range(config.max_iterations):
-            for check_node in range(nof_layers):
-                nodes = graph.row_nodes[check_node]
-                shifts = graph.row_shifts[check_node]
-                if nodes.size == 0:
-                    continue
-                v2c = soft[:, nodes, :]
-                spread_indices = (
-                    offsets[None, None, :] + shifts[None, :, None]
-                ) % z
-                batch_index = cp.arange(batch, dtype=cp.int32)[:, None, None]
-                edge_axis = cp.arange(nodes.size, dtype=cp.int32)[None, :, None]
-                rotated = v2c[
-                    batch_index,
-                    edge_axis,
-                    cp.broadcast_to(spread_indices, (batch, nodes.size, z)),
-                ]
-                absolute = cp.abs(rotated)
-                first_index = cp.argmin(absolute, axis=1).astype(cp.int32)
-                first = cp.min(absolute, axis=1)
-                edge_index = cp.arange(nodes.size, dtype=cp.int32)
-                masked = cp.where(
-                    edge_index[None, :, None] == first_index[:, None, :],
-                    cp.int32(LLR_INFINITY),
-                    absolute,
-                )
-                second = cp.min(masked, axis=1)
-                second = cp.where(cp.isinf(second), first, second)
-                sign = (
-                    cp.sum((rotated < 0).astype(cp.int32), axis=1) & cp.int32(1)
-                ).astype(cp.uint8)
-                reverse = (
-                    offsets[None, None, :] + z - shifts[None, :, None]
-                ) % z
-                reverse = cp.broadcast_to(reverse, (batch, nodes.size, z))
-                selected_first = first[batch_index, reverse]
-                selected_second = second[batch_index, reverse]
-                selected_index = first_index[batch_index, reverse]
-                selected_sign = sign[batch_index, reverse]
-                value = cp.where(
-                    selected_index != edge_index[None, :, None],
-                    selected_first,
-                    selected_second,
-                )
-                value = cp.where(
-                    cp.isinf(value),
-                    cp.int32(LLR_FINITE_MAX),
-                    cp.round(value * 0.8),
-                ).astype(cp.int32)
-                final_sign = selected_sign ^ (v2c < 0).astype(cp.uint8)
-                c2v = cp.where(final_sign == 0, value, -value)
-                combined = v2c + c2v
-                soft[:, nodes, :] = cp.where(
-                    combined > LLR_FINITE_MAX,
-                    cp.int32(LLR_INFINITY),
-                    cp.where(
-                        combined < -LLR_FINITE_MAX,
-                        cp.int32(-LLR_INFINITY),
-                        combined,
-                    ),
-                )
-            converged = self._converged_batch(soft, graph, nof_layers, z)
-            if (
-                config.early_termination
-                and iteration + 1 >= config.min_iterations
-                and bool(cp.all(converged).item())
-            ):
-                iteration_used = iteration + 1
-                break
-
-        converged_flags = self._converged_batch(soft, graph, nof_layers, z).tolist()
-        bits = (soft[:, :k, :].reshape(batch, -1) <= 0).astype(cp.uint8)
+        bits = cp.empty((batch, k * z), dtype=cp.uint8)
+        result_flags = cp.empty((batch, 2), dtype=cp.int32)
+        self._decode_kernel(
+            (batch,),
+            (z,),
+            (
+                graph.row_ptr,
+                graph.edge_nodes,
+                graph.edge_shifts,
+                cp.ascontiguousarray(llrs),
+                bits,
+                result_flags,
+                input_length,
+                k,
+                n_full,
+                z,
+                copied // z,
+                nof_layers,
+                config.max_iterations,
+                config.min_iterations,
+                int(config.early_termination),
+            ),
+        )
+        flags = result_flags.get()
         return tuple(
             DecodeResult(
                 bits=bits[index],
-                success=bool(converged_flags[index]),
-                converged=bool(converged_flags[index]),
-                iterations=iteration_used,
+                success=bool(flags[index, 0]),
+                converged=bool(flags[index, 0]),
+                iterations=int(flags[index, 1]),
                 crc_ok=None,
             )
             for index in range(batch)
         )
 
     def _converged(self, soft: Any, graph: _CupyGraph, nof_layers: int, z: int) -> bool:
-        cp = self._cp
-        hard = (soft <= 0).astype(cp.uint8)
-        syndrome = cp.zeros(nof_layers, dtype=cp.uint8)
-        for check_node in range(nof_layers):
-            values = cp.zeros(z, dtype=cp.uint8)
-            for node, shift in zip(
-                graph.row_nodes_host[check_node].tolist(),
-                graph.row_shifts_host[check_node].tolist(),
-            ):
-                values ^= cp.roll(hard[int(node)], -int(shift))
-            syndrome[check_node] = cp.any(values).astype(cp.uint8)
-        return bool(cp.all(syndrome == 0).item())
+        return bool(self._converged_batch(soft[None, :, :], graph, nof_layers, z)[0].item())
 
     def _converged_batch(
         self, soft: Any, graph: _CupyGraph, nof_layers: int, z: int
     ) -> Any:
         cp = self._cp
         hard = (soft <= 0).astype(cp.uint8)
-        syndrome = cp.zeros((soft.shape[0], nof_layers), dtype=cp.uint8)
-        for check_node in range(nof_layers):
-            values = cp.zeros((soft.shape[0], z), dtype=cp.uint8)
-            for node, shift in zip(
-                graph.row_nodes_host[check_node].tolist(),
-                graph.row_shifts_host[check_node].tolist(),
-            ):
-                values ^= cp.roll(hard[:, int(node), :], -int(shift), axis=1)
-            syndrome[:, check_node] = cp.any(values, axis=1).astype(cp.uint8)
-        return cp.all(syndrome == 0, axis=1)
+        nodes = graph.decoder_nodes[:nof_layers]
+        shifts = graph.decoder_shifts[:nof_layers]
+        valid = graph.decoder_valid[:nof_layers]
+        values = hard[:, nodes, :]
+        rotate = (
+            cp.arange(z, dtype=cp.int32)[None, None, None, :]
+            + shifts[None, :, :, None]
+        ) % z
+        rotated = cp.take_along_axis(
+            values,
+            cp.broadcast_to(rotate, (soft.shape[0], nof_layers, nodes.shape[1], z)),
+            axis=3,
+        )
+        masked = cp.where(valid[None, :, :, None] != 0, rotated, cp.uint8(0))
+        parity = (cp.sum(masked.astype(cp.int32), axis=2) & cp.int32(1)).astype(cp.uint8)
+        return cp.all(parity == 0, axis=(1, 2))
